@@ -15,6 +15,7 @@ router.get('/', requirePermission('view_settings'), UserController.list);
 router.post('/', requirePermission('manage_users'), UserController.create);
 router.patch('/:id/role', requirePermission('manage_users'), UserController.reassignRole);
 router.patch('/:id/status', requirePermission('manage_users'), UserController.toggleActive);
+router.patch('/:id/skills', requirePermission('manage_users'), UserController.updateSkills);
 
 export const userRoutes = router;
 

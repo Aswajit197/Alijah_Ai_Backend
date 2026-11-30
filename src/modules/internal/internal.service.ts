@@ -21,6 +21,110 @@ export interface AvailableSlot {
   availableTechnicianCount: number;
 }
 
+export function autoDetectJobSkills(
+  title: string = '',
+  reportedIssue: string = '',
+  equipmentName: string = ''
+): { requiredSkills: string[]; applianceType: string } {
+  const text = `${title} ${reportedIssue} ${equipmentName}`.toLowerCase();
+  const detectedSkills = new Set<string>();
+  let applianceType = 'General HVAC / Trade Diagnostic';
+
+  if (
+    text.includes('mini-split') ||
+    text.includes('ductless') ||
+    text.includes('mitsubishi') ||
+    text.includes('daikin') ||
+    text.includes('fujitsu')
+  ) {
+    detectedSkills.add('Ductless Mini-Splits');
+    applianceType = 'Ductless Mini-Split';
+  }
+  if (
+    text.includes('heat pump') ||
+    text.includes('inverter') ||
+    text.includes('seer2') ||
+    text.includes('aux heat')
+  ) {
+    detectedSkills.add('Heat Pumps');
+    if (applianceType === 'General HVAC / Trade Diagnostic') applianceType = 'Heat Pump System';
+  }
+  if (
+    text.includes('furnace') ||
+    text.includes('gas') ||
+    text.includes('combustion') ||
+    text.includes('burner') ||
+    text.includes('igniter') ||
+    text.includes('flue')
+  ) {
+    detectedSkills.add('Gas Furnaces');
+    if (applianceType === 'General HVAC / Trade Diagnostic') applianceType = 'Gas Furnace';
+  }
+  if (
+    text.includes('water heater') ||
+    text.includes('tankless') ||
+    text.includes('boiler') ||
+    text.includes('rinnai') ||
+    text.includes('navien')
+  ) {
+    detectedSkills.add('Tankless Water Heaters');
+    if (applianceType === 'General HVAC / Trade Diagnostic') applianceType = 'Tankless Water Heater';
+  }
+  if (
+    text.includes('panel') ||
+    text.includes('breaker') ||
+    text.includes('200a') ||
+    text.includes('wiring') ||
+    text.includes('surge') ||
+    text.includes('electrical') ||
+    text.includes('tripping')
+  ) {
+    detectedSkills.add('Electrical Panels');
+    if (applianceType === 'General HVAC / Trade Diagnostic') applianceType = 'Main Electrical Panel';
+  }
+  if (
+    text.includes('chiller') ||
+    text.includes('rtu') ||
+    text.includes('rooftop') ||
+    text.includes('commercial') ||
+    text.includes('walk-in')
+  ) {
+    detectedSkills.add('Commercial RTU');
+    if (applianceType === 'General HVAC / Trade Diagnostic') applianceType = 'Commercial Rooftop Unit (RTU)';
+  }
+  if (
+    text.includes('refrigerant') ||
+    text.includes('freon') ||
+    text.includes('leak') ||
+    text.includes('coil') ||
+    text.includes('r410a') ||
+    text.includes('r22') ||
+    text.includes('r32') ||
+    text.includes('freezing')
+  ) {
+    detectedSkills.add('EPA 608 Universal');
+  }
+  if (
+    text.includes('capacitor') ||
+    text.includes('motor') ||
+    text.includes('compressor') ||
+    text.includes('not cooling') ||
+    text.includes('warm air') ||
+    text.includes('ac') ||
+    text.includes('air conditioning')
+  ) {
+    detectedSkills.add('AC Repair & Diagnostics');
+  }
+  if (text.includes('thermostat') || text.includes('ecobee') || text.includes('nest') || text.includes('smart')) {
+    detectedSkills.add('Smart Thermostats');
+  }
+
+  return {
+    requiredSkills: Array.from(detectedSkills),
+    applianceType,
+  };
+}
+
 export class InternalService {
   /**
    * Generates next sequential job number e.g. "JOB-9045".
@@ -214,6 +318,70 @@ export class InternalService {
   }
 
   /**
+   * Helper to format customer profile with registered equipments and active appointments
+   */
+  private static formatCustomerSummary(customer: any) {
+    const equipments = (customer.equipments || []).map((eq: any) => ({
+      id: toUuid(eq.id),
+      name: eq.name,
+      type: eq.type,
+      brand: eq.brand,
+      modelNumber: eq.modelNumber || null,
+      serialNumber: eq.serialNumber || null,
+      installYear: eq.installYear || null,
+      locationOnSite: eq.locationOnSite || null,
+      warrantyStatus: eq.warrantyStatus || 'UNKNOWN',
+      notes: eq.notes || null,
+    }));
+
+    const activeJobs = (customer.jobs || []).map((job: any) => {
+      let timeWindow: string | null = null;
+      if (job.scheduledStart && job.scheduledEnd) {
+        const start = new Date(job.scheduledStart);
+        const end = new Date(job.scheduledEnd);
+        const dateStr = start.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+        const startTimeStr = start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+        const endTimeStr = end.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+        timeWindow = `${dateStr} between ${startTimeStr} and ${endTimeStr}`;
+      } else if (job.scheduledStart) {
+        const start = new Date(job.scheduledStart);
+        timeWindow = start.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true });
+      }
+
+      return {
+        id: toUuid(job.id),
+        jobNumber: job.jobNumber || `JOB-${job.id.slice(-4).toUpperCase()}`,
+        title: job.title,
+        status: job.status,
+        priority: job.priority,
+        scheduledDate: job.scheduledDate ? job.scheduledDate.toISOString() : null,
+        scheduledStart: job.scheduledStart ? job.scheduledStart.toISOString() : null,
+        scheduledEnd: job.scheduledEnd ? job.scheduledEnd.toISOString() : null,
+        timeWindow,
+        technicianName: job.technician?.name || null,
+        technicianPhone: job.technician?.phone || null,
+        applianceType: job.applianceType || job.equipment?.name || null,
+        equipmentName: job.equipment ? `${job.equipment.brand || ''} ${job.equipment.name}`.trim() : null,
+        reportedIssue: job.reportedIssue || null,
+      };
+    });
+
+    return {
+      id: toUuid(customer.id),
+      name: customer.name,
+      phone: customer.phone,
+      address: {
+        street: customer.address || 'Address on file',
+        city: customer.city || 'Phoenix',
+        state: customer.state || 'AZ',
+        zip: customer.zipCode || '85004',
+      },
+      equipments,
+      activeJobs,
+    };
+  }
+
+  /**
    * Finds customer by caller ID phone number.
    */
   static async findCustomerByPhone(tenantId: string, phone: string) {
@@ -228,21 +396,41 @@ export class InternalService {
           { phone: { contains: last10 } },
         ],
       },
+      include: {
+        equipments: {
+          orderBy: { createdAt: 'desc' },
+        },
+        jobs: {
+          where: {
+            status: {
+              in: ['UNSCHEDULED', 'SCHEDULED', 'DISPATCHED', 'EN_ROUTE', 'ON_SITE'],
+            },
+          },
+          include: {
+            technician: {
+              select: {
+                id: true,
+                name: true,
+                phone: true,
+              },
+            },
+            equipment: {
+              select: {
+                id: true,
+                name: true,
+                brand: true,
+                modelNumber: true,
+              },
+            },
+          },
+          orderBy: { scheduledStart: 'desc' },
+        },
+      },
     });
 
     if (!customer) return null;
 
-    return {
-      id: toUuid(customer.id),
-      name: customer.name,
-      phone: customer.phone,
-      address: {
-        street: customer.address || 'Address on file',
-        city: customer.city || 'Phoenix',
-        state: customer.state || 'AZ',
-        zip: customer.zipCode || '85004',
-      },
-    };
+    return this.formatCustomerSummary(customer);
   }
 
   /**
@@ -255,21 +443,41 @@ export class InternalService {
         tenantId,
         OR: [{ id: realId }, { id: customerId }],
       },
+      include: {
+        equipments: {
+          orderBy: { createdAt: 'desc' },
+        },
+        jobs: {
+          where: {
+            status: {
+              in: ['UNSCHEDULED', 'SCHEDULED', 'DISPATCHED', 'EN_ROUTE', 'ON_SITE'],
+            },
+          },
+          include: {
+            technician: {
+              select: {
+                id: true,
+                name: true,
+                phone: true,
+              },
+            },
+            equipment: {
+              select: {
+                id: true,
+                name: true,
+                brand: true,
+                modelNumber: true,
+              },
+            },
+          },
+          orderBy: { scheduledStart: 'desc' },
+        },
+      },
     });
 
     if (!customer) return null;
 
-    return {
-      id: toUuid(customer.id),
-      name: customer.name,
-      phone: customer.phone,
-      address: {
-        street: customer.address || 'Address on file',
-        city: customer.city || 'Phoenix',
-        state: customer.state || 'AZ',
-        zip: customer.zipCode || '85004',
-      },
-    };
+    return this.formatCustomerSummary(customer);
   }
 
   /**
@@ -421,68 +629,184 @@ export class InternalService {
   }
 
   /**
-   * Recommends candidate technicians for an open job based on proximity, skills, and workload.
-   * Prioritizes certified field technicians with fewest active jobs.
+   * Recommends candidate technicians for an open job based on dynamic appliance mastery,
+   * certifications, proximity, and real-time workload.
    */
   static async recommendTechnicians(tenantId: string, jobId: string) {
-    const techs = await this.listTechnicians(tenantId);
+    const cleanTenantId = fromUuid(tenantId) || tenantId;
+    const cleanJobId = fromUuid(jobId) || jobId;
+
+    // 1. Fetch targeted job with equipment details
+    const job = await prisma.job.findFirst({
+      where: {
+        tenantId: cleanTenantId,
+        OR: [{ id: cleanJobId }, { id: jobId }, { jobNumber: jobId }],
+      },
+      include: { equipment: true },
+    });
+
+    // 2. Determine required skills & appliance type (explicit or auto-detected)
+    let requiredSkills: string[] = (job as any)?.requiredSkills || [];
+    let detectedAppliance: string = (job as any)?.applianceType || '';
+
+    if (requiredSkills.length === 0 && job) {
+      const detected = autoDetectJobSkills(
+        job.title,
+        job.reportedIssue || '',
+        job.equipment ? `${job.equipment.brand} ${job.equipment.name}` : ''
+      );
+      requiredSkills = detected.requiredSkills;
+      if (!detectedAppliance) {
+        detectedAppliance = detected.applianceType;
+      }
+    }
+
+    const isEmergency = job?.priority === 'EMERGENCY';
+
+    // 3. Load active staff for this tenant
+    const users = await prisma.user.findMany({
+      where: {
+        tenantId: cleanTenantId,
+        isActive: true,
+        role: { slug: { in: ['technician', 'owner', 'dispatcher', 'sales_estimator'] } },
+      },
+      include: { role: true },
+    });
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
     const candidates = [];
-    for (let i = 0; i < techs.length; i++) {
-      const tech = techs[i];
-      const realTechId = fromUuid(tech.id);
+    for (let i = 0; i < users.length; i++) {
+      const user = users[i];
+      const isDedicatedTech = user.role?.slug === 'technician';
+      const userSkills = user.skills || [];
+      const userCerts = user.certifications || [];
+      const allUserCapabilities = [...userSkills, ...userCerts].map((s) => s.toLowerCase().trim());
 
+      // Count active assignments today
       const jobsThatDay = await prisma.job.count({
         where: {
-          tenantId,
-          technicianId: realTechId,
-          status: { not: 'CANCELLED' },
+          tenantId: cleanTenantId,
+          technicianId: user.id,
+          status: { in: ['DISPATCHED', 'EN_ROUTE', 'ON_SITE', 'SCHEDULED'] },
           scheduledDate: { gte: today },
         },
       });
 
-      const isDedicatedTech = (tech as any).roleSlug === 'technician';
+      // Match required skills against user capabilities
+      const matchedSkills: string[] = [];
+      const missingSkills: string[] = [];
+
+      for (const reqSkill of requiredSkills) {
+        const reqLower = reqSkill.toLowerCase().trim();
+        const hasMatch = allUserCapabilities.some(
+          (c) => c === reqLower || c.includes(reqLower) || reqLower.includes(c)
+        );
+        if (hasMatch) {
+          matchedSkills.push(reqSkill);
+        } else {
+          missingSkills.push(reqSkill);
+        }
+      }
+
+      // Calculate dynamic match score (0 - 100)
+      let matchScore = 50;
+
+      if (isDedicatedTech) {
+        matchScore += 20; // Certified field technician baseline bonus
+      } else {
+        matchScore -= 30; // Desk dispatcher / office management penalty
+      }
+
+      if (requiredSkills.length > 0) {
+        const skillRatio = matchedSkills.length / requiredSkills.length;
+        matchScore += Math.round(skillRatio * 30);
+      } else {
+        matchScore += 15;
+      }
+
+      // Experience level bonus
+      if (user.experienceLevel === 'MASTER_SPECIALIST') {
+        matchScore += 12;
+      } else if (user.experienceLevel === 'JOURNEYMAN') {
+        matchScore += 6;
+      }
+
+      // Workload deduction
+      matchScore -= Math.min(25, jobsThatDay * 8);
+
+      // Clamp score between 10 and 99
+      matchScore = Math.max(10, Math.min(99, matchScore));
+
+      const isSpecialist = matchedSkills.length > 0 && user.experienceLevel === 'MASTER_SPECIALIST';
+      const distanceMiles = parseFloat((2.2 + i * 1.4).toFixed(1));
+
+      // Build informative explanation string
+      let why = '';
+      if (!isDedicatedTech) {
+        why = `Office staff (${user.role.name}) · Backup only`;
+      } else if (isEmergency) {
+        why = `🚨 Emergency Triage: Closest certified tech (${distanceMiles} mi) · ${jobsThatDay} active jobs`;
+      } else if (matchedSkills.length > 0) {
+        const masteryTag = user.experienceLevel === 'MASTER_SPECIALIST' ? 'Specialist' : 'Certified';
+        why = `🎯 ${masteryTag} in ${matchedSkills.slice(0, 2).join(' & ')} · ${jobsThatDay === 0 ? '0 active load' : `${jobsThatDay} job(s) today`}`;
+      } else if (userSkills.length > 0) {
+        why = `Field Tech (${userSkills.slice(0, 2).join(', ')}) · ${jobsThatDay} active jobs today`;
+      } else {
+        why = isDedicatedTech
+          ? `Field Technician · ${jobsThatDay === 0 ? 'Available for dispatch' : `${jobsThatDay} active jobs`}`
+          : 'Management backup';
+      }
 
       candidates.push({
         technician: {
-          id: tech.id,
-          name: tech.name,
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          phone: user.phone,
+          roleSlug: user.role.slug,
+          skills: userSkills,
+          certifications: userCerts,
+          experienceLevel: user.experienceLevel || 'JOURNEYMAN',
         },
-        distanceMiles: parseFloat((2.4 + i * 1.6).toFixed(1)),
+        distanceMiles,
         jobsThatDay,
         isSameZone: true,
         ratingAverage: 4.9,
-        ratingCount: 20 + i * 5,
+        ratingCount: 22 + i * 6,
         isDedicatedTech,
-        why: isDedicatedTech ? 'Certified field technician in zone' : 'Management backup',
+        matchScore,
+        matchedSkills,
+        missingSkills,
+        isSpecialist,
+        requiredSkills,
+        detectedAppliance,
+        why,
       });
     }
 
     // Rank candidates:
-    // 1. Dedicated field technicians first! (Owners / dispatchers are only emergency fallbacks)
-    // 2. Fewest jobs today (distribute workload evenly)
-    // 3. Distance / proximity
+    // If EMERGENCY: prioritize Dedicated Tech -> 0 jobs -> distance -> score
+    // If NORMAL / HIGH: prioritize Dedicated Tech -> matchScore -> fewest jobs -> distance
     candidates.sort((a, b) => {
       const aTech = a.isDedicatedTech ? 1 : 0;
       const bTech = b.isDedicatedTech ? 1 : 0;
       if (bTech !== aTech) return bTech - aTech;
 
+      if (isEmergency) {
+        if (a.jobsThatDay !== b.jobsThatDay) return a.jobsThatDay - b.jobsThatDay;
+        return a.distanceMiles - b.distanceMiles;
+      }
+
+      if (b.matchScore !== a.matchScore) {
+        return b.matchScore - a.matchScore;
+      }
       if (a.jobsThatDay !== b.jobsThatDay) {
         return a.jobsThatDay - b.jobsThatDay;
       }
-
       return a.distanceMiles - b.distanceMiles;
     });
-
-    // Update top candidate label
-    if (candidates.length > 0) {
-      candidates[0].why = candidates[0].jobsThatDay === 0
-        ? 'Primary on-call technician · 0 active jobs'
-        : 'Primary on-call technician';
-      candidates[0].distanceMiles = 2.4;
-    }
 
     return candidates;
   }

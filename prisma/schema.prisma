@@ -124,6 +124,11 @@ model User {
   roleId             String
   isActive           Boolean   @default(true)
   
+  // Skills, Certifications & Appliance Mastery (Dynamic)
+  skills             String[]  @default([])
+  certifications     String[]  @default([])
+  experienceLevel    String?   @default("JOURNEYMAN") // "APPRENTICE" | "JOURNEYMAN" | "MASTER_SPECIALIST"
+  
   // Invitation & Onboarding
   inviteToken        String?   @unique
   inviteExpiresAt    DateTime?
@@ -221,6 +226,11 @@ model Job {
   reportedIssue  String?    // Symptoms reported by customer
   notes          String?    // Tech notes
   totalAmount    Decimal?   @db.Decimal(10, 2)
+  
+  // Appliance & Skill Requirements (Dynamic)
+  requiredSkills String[]   @default([])
+  applianceType  String?    // e.g. "Ductless Mini-Split", "Heat Pump", "Gas Furnace", "Water Heater", "Main Electrical Panel"
+  complexity     String?    @default("STANDARD") // "STANDARD" | "HIGH" | "COMPLEX"
   
   tenant         Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   customer       Customer   @relation(fields: [customerId], references: [id], onDelete: Cascade)

@@ -16,6 +16,9 @@ export class UserService {
         isInviteAccepted: true,
         inviteExpiresAt: true,
         createdAt: true,
+        skills: true,
+        certifications: true,
+        experienceLevel: true,
         role: {
           select: {
             id: true,
@@ -171,6 +174,37 @@ export class UserService {
         id: true,
         email: true,
         isActive: true,
+      },
+    });
+  }
+
+  static async updateSkills(
+    tenantId: string,
+    userId: string,
+    data: { skills?: string[]; certifications?: string[]; experienceLevel?: string }
+  ) {
+    const user = await prisma.user.findFirst({
+      where: { id: userId, tenantId },
+    });
+    if (!user) {
+      throw new Error('User not found in this company');
+    }
+
+    return prisma.user.update({
+      where: { id: userId },
+      data: {
+        ...(data.skills ? { skills: data.skills } : {}),
+        ...(data.certifications ? { certifications: data.certifications } : {}),
+        ...(data.experienceLevel !== undefined ? { experienceLevel: data.experienceLevel } : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        skills: true,
+        certifications: true,
+        experienceLevel: true,
+        role: { select: { slug: true, name: true } },
       },
     });
   }

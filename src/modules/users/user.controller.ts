@@ -55,4 +55,19 @@ export class UserController {
       return errorResponse(res, err.message, 400);
     }
   }
+
+  static async updateSkills(req: Request, res: Response) {
+    try {
+      const id = String(req.params.id);
+      const { skills, certifications, experienceLevel } = req.body;
+      const updated = await UserService.updateSkills(req.tenantId!, id, {
+        skills: Array.isArray(skills) ? skills : undefined,
+        certifications: Array.isArray(certifications) ? certifications : undefined,
+        experienceLevel: typeof experienceLevel === 'string' ? experienceLevel : undefined,
+      });
+      return successResponse(res, updated, 'Technician skills and mastery updated');
+    } catch (err: any) {
+      return errorResponse(res, err.message, 400);
+    }
+  }
 }

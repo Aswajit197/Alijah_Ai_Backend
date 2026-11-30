@@ -4,6 +4,7 @@ import { broadcastJobUpdate } from '../../utils/jobEvents.js';
 import { MailService } from '../../services/mail.service.js';
 import { TenantSettingsService } from '../../services/tenantSettings.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
+import { autoDetectJobSkills } from '../internal/internal.service.js';
 import jwt from 'jsonwebtoken';
 
 export interface CreateJobInput {
@@ -21,6 +22,9 @@ export interface CreateJobInput {
   reportedIssue?: string;
   notes?: string;
   totalAmount?: number;
+  requiredSkills?: string[];
+  applianceType?: string;
+  complexity?: string;
 }
 
 export interface DispatchJobInput {
@@ -33,6 +37,9 @@ export interface DispatchJobInput {
   serviceAddress?: string;
   gateCode?: string;
   reportedIssue?: string;
+  requiredSkills?: string[];
+  applianceType?: string;
+  complexity?: string;
 }
 
 export interface PublicJobRequestInput {
@@ -237,6 +244,15 @@ export class JobService {
 
     const status: JobStatus = data.technicianId && scheduledStart ? 'SCHEDULED' : (data.status || 'UNSCHEDULED');
 
+    // Auto-detect appliance & skills if not explicitly provided
+    let reqSkills = Array.isArray(data.requiredSkills) ? data.requiredSkills : [];
+    let appType = data.applianceType;
+    if (reqSkills.length === 0) {
+      const detected = autoDetectJobSkills(data.title, data.reportedIssue || '');
+      reqSkills = detected.requiredSkills;
+      if (!appType) appType = detected.applianceType;
+    }
+
     const created = await prisma.job.create({
       data: {
         tenantId,
@@ -255,6 +271,9 @@ export class JobService {
         reportedIssue: data.reportedIssue,
         notes: data.notes,
         totalAmount: data.totalAmount ? Number(data.totalAmount) : null,
+        requiredSkills: reqSkills,
+        applianceType: appType || null,
+        complexity: data.complexity || 'STANDARD',
       },
       include: {
         customer: true,
@@ -309,6 +328,9 @@ export class JobService {
         ...(data.serviceAddress !== undefined ? { serviceAddress: data.serviceAddress } : {}),
         ...(data.gateCode !== undefined ? { gateCode: data.gateCode } : {}),
         ...(data.reportedIssue !== undefined ? { reportedIssue: data.reportedIssue } : {}),
+        ...(data.requiredSkills !== undefined ? { requiredSkills: data.requiredSkills } : {}),
+        ...(data.applianceType !== undefined ? { applianceType: data.applianceType } : {}),
+        ...(data.complexity !== undefined ? { complexity: data.complexity } : {}),
       },
       include: {
         customer: true,
@@ -755,6 +777,9 @@ export class JobService {
         name: true,
         email: true,
         phone: true,
+        skills: true,
+        certifications: true,
+        experienceLevel: true,
         role: {
           select: {
             name: true,
