@@ -315,11 +315,18 @@ export class JobService {
     const scheduledEnd = new Date(data.scheduledEnd);
     const scheduledDate = data.scheduledDate ? new Date(data.scheduledDate) : scheduledStart;
 
+    // Preserve active progression status if job is already EN_ROUTE, ON_SITE, or COMPLETED, unless reassigning to a different technician
+    const isReassigningTech = Boolean(job.technicianId && data.technicianId && job.technicianId !== data.technicianId);
+    let nextStatus: JobStatus = 'DISPATCHED';
+    if (!isReassigningTech && (job.status === 'EN_ROUTE' || job.status === 'ON_SITE' || job.status === 'COMPLETED')) {
+      nextStatus = job.status;
+    }
+
     const updated = await prisma.job.update({
       where: { id: jobId },
       data: {
         technicianId: data.technicianId,
-        status: 'DISPATCHED',
+        status: nextStatus,
         scheduledDate,
         scheduledStart,
         scheduledEnd,
@@ -896,6 +903,23 @@ export class JobService {
       throw new Error('Work order not found');
     }
 
+    // Retrieve exact dispatch and status transition notifications for the timeline
+    const timelineEvents = await prisma.notification.findMany({
+      where: {
+        OR: [
+          { entityId: job.id },
+          ...(job.jobNumber ? [{ message: { contains: job.jobNumber } }] : []),
+          ...(job.jobNumber ? [{ title: { contains: job.jobNumber } }] : []),
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const assignedAt = timelineEvents.find(n => n.title.includes('Assigned') || n.title.includes('Dispatched') || n.message.includes('Dispatched') || n.message.includes('Assigned'))?.createdAt || (job.technician ? job.updatedAt : null);
+    const enRouteAt = timelineEvents.find(n => n.title.includes('EN ROUTE') || n.message.includes('EN ROUTE'))?.createdAt || (['EN_ROUTE', 'ON_SITE', 'COMPLETED'].includes(job.status) ? job.updatedAt : null);
+    const onSiteAt = timelineEvents.find(n => n.title.includes('ON SITE') || n.message.includes('ON SITE'))?.createdAt || (['ON_SITE', 'COMPLETED'].includes(job.status) ? job.updatedAt : null);
+    const completedAt = timelineEvents.find(n => n.title.includes('COMPLETED') || n.message.includes('COMPLETED'))?.createdAt || (job.status === 'COMPLETED' ? job.updatedAt : null);
+
     return {
       id: job.id,
       jobNumber: job.jobNumber,
@@ -922,6 +946,13 @@ export class JobService {
         name: job.tenant?.name || 'Service Operations',
         phone: job.tenant?.phone || '(800) 555-0199',
         tradeType: job.tenant?.tradeType || 'HVAC',
+      },
+      timelineEvents: {
+        confirmedAt: job.createdAt,
+        assignedAt,
+        enRouteAt,
+        onSiteAt,
+        completedAt,
       },
     };
   }
