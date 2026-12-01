@@ -2,7 +2,7 @@ import { prisma } from '../../config/database.js';
 import { JobStatus } from '@prisma/client';
 import { broadcastJobUpdate } from '../../utils/jobEvents.js';
 import { MailService } from '../../services/mail.service.js';
-import { toUuid, fromUuid, DEFAULT_TENANT_UUID } from './id-mapper.js';
+import { toUuid, fromUuid, registerMapping } from './id-mapper.js';
 import { buildAddressChoice, ChoiceAddress } from './address-choice.js';
 import { NotificationService } from '../notifications/notification.service.js';
 
@@ -140,6 +140,53 @@ export function autoDetectJobSkills(
 }
 
 export class InternalService {
+  private static readonly UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  /**
+   * Resolves an incoming UUID (from AiService/Temporal) back to the Prisma CUID,
+   * rebuilding the bidirectional mapping from the database if the backend restarted.
+   */
+  private static async resolveRecordId(
+    rawId: string,
+    fetchIds: () => Promise<Array<{ id: string }>>
+  ): Promise<string> {
+    if (!rawId) return rawId;
+    const mapped = fromUuid(rawId);
+    if (mapped !== rawId || !this.UUID_REGEX.test(rawId)) {
+      return mapped;
+    }
+
+    const targetLower = rawId.toLowerCase();
+    const rows = await fetchIds();
+    const match = rows.find(
+      (r) => r.id.toLowerCase() === targetLower || toUuid(r.id) === targetLower
+    );
+    if (match) {
+      registerMapping(match.id, rawId);
+      return match.id;
+    }
+    return mapped;
+  }
+
+  private static resolveCustomerId(tenantId: string, customerId: string) {
+    return this.resolveRecordId(customerId, () =>
+      prisma.customer.findMany({ where: { tenantId }, select: { id: true } })
+    );
+  }
+
+  private static resolveJobId(tenantId: string, jobId: string) {
+    return this.resolveRecordId(jobId, () =>
+      prisma.job.findMany({ where: { tenantId }, select: { id: true } })
+    );
+  }
+
+  private static resolveUserId(tenantId: string, userId: string) {
+    return this.resolveRecordId(userId, () =>
+      prisma.user.findMany({ where: { tenantId }, select: { id: true } })
+    );
+  }
+
   /**
    * Generates next sequential job number e.g. "JOB-9045".
    */
@@ -177,7 +224,7 @@ export class InternalService {
     if (!tenant) return null;
 
     return {
-      tenantId: DEFAULT_TENANT_UUID,
+      tenantId: toUuid(tenant.id),
       businessName: tenant.name,
       timezone: 'America/Phoenix',
     };
@@ -452,10 +499,11 @@ export class InternalService {
    * Finds customer by ID.
    */
   static async findCustomerById(tenantId: string, customerId: string) {
-    const realId = fromUuid(customerId);
+    const cleanTenantId = fromUuid(tenantId) || tenantId;
+    const realId = await this.resolveCustomerId(cleanTenantId, customerId);
     const customer = await prisma.customer.findFirst({
       where: {
-        tenantId,
+        tenantId: cleanTenantId,
         OR: [{ id: realId }, { id: customerId }],
       },
       include: {
@@ -567,10 +615,16 @@ export class InternalService {
    * Creates a work order job in the database and broadcasts SSE live events.
    */
   static async createJob(tenantId: string, data: any) {
-    const customerId = fromUuid(data.customerId);
-    const customer = await prisma.customer.findUnique({ where: { id: customerId } });
+    const cleanTenantId = fromUuid(tenantId) || tenantId;
+    const customerId = await this.resolveCustomerId(cleanTenantId, data.customerId);
+    const customer = await prisma.customer.findFirst({
+      where: { id: customerId, tenantId: cleanTenantId },
+    });
+    if (!customer) {
+      throw new Error(`Customer ${data.customerId} not found in tenant`);
+    }
 
-    const jobNumber = await this.generateJobNumber(tenantId);
+    const jobNumber = await this.generateJobNumber(cleanTenantId);
     const slotStart = data.slotStart ? new Date(data.slotStart) : new Date();
     const slotEnd = new Date(slotStart.getTime() + 2 * 60 * 60 * 1000);
 
@@ -580,7 +634,7 @@ export class InternalService {
 
     const job = await prisma.job.create({
       data: {
-        tenantId,
+        tenantId: cleanTenantId,
         customerId,
         jobNumber,
         title: data.problemSummary || `${data.trade ? data.trade.toUpperCase() : 'HVAC'} Service Visit`,
@@ -653,7 +707,7 @@ export class InternalService {
     options: RecommendTechniciansOptions = {}
   ) {
     const cleanTenantId = fromUuid(tenantId) || tenantId;
-    const cleanJobId = fromUuid(jobId) || jobId;
+    const cleanJobId = await this.resolveJobId(cleanTenantId, jobId);
     const onlyFreeInSlot = options.onlyFreeInSlot !== false;
     const includeNonTechBackup = options.includeNonTechBackup === true;
     const excludedIds = new Set(options.excludeTechnicianIds || []);
@@ -904,8 +958,8 @@ export class InternalService {
    */
   static async assignTechnician(tenantId: string, jobId: string, technicianId: string) {
     const cleanTenantId = fromUuid(tenantId) || tenantId;
-    const realJobId = fromUuid(jobId);
-    const realTechId = fromUuid(technicianId);
+    const realJobId = await this.resolveJobId(cleanTenantId, jobId);
+    const realTechId = await this.resolveUserId(cleanTenantId, technicianId);
 
     const existingJob = await prisma.job.findFirst({
       where: { id: realJobId, tenantId: cleanTenantId },
@@ -968,7 +1022,7 @@ export class InternalService {
    */
   static async unassignTechnician(tenantId: string, jobId: string) {
     const cleanTenantId = fromUuid(tenantId) || tenantId;
-    const realJobId = fromUuid(jobId);
+    const realJobId = await this.resolveJobId(cleanTenantId, jobId);
 
     const existingJob = await prisma.job.findFirst({
       where: { id: realJobId, tenantId: cleanTenantId },
@@ -995,7 +1049,7 @@ export class InternalService {
    */
   static async updateJobStatus(tenantId: string, jobId: string, status: string, notes?: string) {
     const cleanTenantId = fromUuid(tenantId) || tenantId;
-    const realJobId = fromUuid(jobId);
+    const realJobId = await this.resolveJobId(cleanTenantId, jobId);
 
     const existingJob = await prisma.job.findFirst({
       where: { id: realJobId, tenantId: cleanTenantId },

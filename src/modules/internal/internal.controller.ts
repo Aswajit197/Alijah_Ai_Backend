@@ -145,7 +145,14 @@ export class InternalController {
     try {
       const jobId = String(req.params.jobId || '');
       const candidates = await InternalService.recommendTechnicians(req.tenantId!, jobId);
-      return res.json({ data: candidates });
+      const uuidSafeCandidates = candidates.map((c) => ({
+        ...c,
+        technician: {
+          ...c.technician,
+          id: toUuid(c.technician.id),
+        },
+      }));
+      return res.json({ data: uuidSafeCandidates });
     } catch (error: any) {
       return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: error.message } });
     }
@@ -249,7 +256,7 @@ export class InternalController {
         totalCents: 12900,
         balanceCents: 12900,
         status: 'ISSUED',
-        paymentUrl: 'http://localhost:3000/pay/sample',
+        paymentUrl: `${process.env.COMPANY_APP_URL || process.env.COMPANY_FRONTEND_URL || ''}/billing`,
       },
     });
   }
@@ -265,7 +272,7 @@ export class InternalController {
         totalCents: 12900,
         balanceCents: 12900,
         status: 'SENT',
-        paymentUrl: 'http://localhost:3000/pay/sample',
+        paymentUrl: `${process.env.COMPANY_APP_URL || process.env.COMPANY_FRONTEND_URL || ''}/billing`,
       },
     });
   }
@@ -334,7 +341,10 @@ export class InternalController {
    */
   static async checkPolicy(req: InternalRequest, res: Response) {
     const { action, amountCents } = req.body || {};
-    const tenantId = req.tenantId || 'cmwg840lc0001yeczrxxdxt6r';
+    const tenantId = req.tenantId;
+    if (!tenantId) {
+      return res.status(400).json({ error: { code: 'MISSING_TENANT', message: 'Missing tenant context' } });
+    }
     const settings = TenantSettingsService.getSettings(tenantId);
 
     // Rule 1: The Company Dispatch Policy (dispatch.assign)

@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../../config/database.js';
 import { env } from '../../config/env.js';
-import { DEFAULT_TENANT_UUID, fromUuid, registerMapping } from './id-mapper.js';
+import { DEFAULT_TENANT_UUID, fromUuid, registerMapping, toUuid } from './id-mapper.js';
 
 export interface InternalRequest extends Request {
   tenantId?: string;
@@ -74,11 +74,18 @@ export async function resolveInternalTenant(req: InternalRequest, res: Response,
     }
 
     const resolvedId = fromUuid(rawTenantId);
+    const rawLower = rawTenantId.toLowerCase();
     let matched = activeTenants.find(
-      (t) => t.id === resolvedId || t.id === rawTenantId || t.slug === rawTenantId
+      (t) =>
+        t.id === resolvedId ||
+        t.id === rawTenantId ||
+        t.slug === rawTenantId ||
+        toUuid(t.id) === rawLower
     );
 
-    if (!matched) {
+    if (matched) {
+      registerMapping(matched.id, rawTenantId);
+    } else {
       matched = defaultTenant;
     }
 
