@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../../config/database.js';
+import { env } from '../../config/env.js';
 import { DEFAULT_TENANT_UUID, fromUuid, registerMapping } from './id-mapper.js';
 
 export interface InternalRequest extends Request {
@@ -17,9 +18,21 @@ export async function requireServiceToken(req: Request, res: Response, next: Nex
   }
 
   const token = req.headers['x-service-token'] as string;
-  const expected = process.env.CORE_SERVICE_TOKEN || 'replace-with-a-long-random-string';
+  const expected = env.CORE_SERVICE_TOKEN;
 
-  if (!token || token !== expected) {
+  if (
+    env.NODE_ENV === 'production' &&
+    (!expected || expected === 'replace-with-a-long-random-string')
+  ) {
+    return res.status(500).json({
+      error: {
+        code: 'SERVER_MISCONFIGURED',
+        message: 'CORE_SERVICE_TOKEN must be configured in production',
+      },
+    });
+  }
+
+  if (!token || !expected || token !== expected) {
     return res.status(401).json({
       error: {
         code: 'UNAUTHENTICATED',
@@ -33,8 +46,8 @@ export async function requireServiceToken(req: Request, res: Response, next: Nex
 
 /**
  * Resolves the tenant from the x-tenant-id header.
- * Seamlessly maps the simulator demo UUID (11111111-1111-4111-8111-111111111111)
- * or mapped CUID to the active database Tenant.
+ * Maps the legacy service UUID (11111111-1111-4111-8111-111111111111)
+ * or CUID to the active database Tenant.
  */
 export async function resolveInternalTenant(req: InternalRequest, res: Response, next: NextFunction) {
   const rawTenantId = req.headers['x-tenant-id'] as string;
@@ -51,9 +64,7 @@ export async function resolveInternalTenant(req: InternalRequest, res: Response,
       });
     }
 
-    // Default to Vanguard Electric & Power or the primary active company
-    const defaultTenant =
-      activeTenants.find((t) => t.slug === 'vanguard-electric') || activeTenants[0];
+    const defaultTenant = activeTenants[0];
     registerMapping(defaultTenant.id, DEFAULT_TENANT_UUID);
 
     if (!rawTenantId || rawTenantId.toLowerCase() === DEFAULT_TENANT_UUID.toLowerCase()) {

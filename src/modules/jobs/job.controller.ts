@@ -266,9 +266,9 @@ export class JobController {
     }
   }
 
-  static async listCalls(_req: Request, res: Response) {
+  static async listCalls(req: Request, res: Response) {
     try {
-      const calls = await JobService.listCalls();
+      const calls = await JobService.listCalls(req.tenantId);
       return successResponse(res, calls, 'Voice calls retrieved');
     } catch (err: any) {
       return errorResponse(res, err.message, 500);
@@ -277,7 +277,7 @@ export class JobController {
 
   static async getCallDetail(req: Request, res: Response) {
     try {
-      const call = await JobService.getCallDetail(String(req.params.callId));
+      const call = await JobService.getCallDetail(String(req.params.callId), req.tenantId);
       return successResponse(res, call, 'Voice call detail retrieved');
     } catch (err: any) {
       return errorResponse(res, err.message, 404);

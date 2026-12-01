@@ -21,6 +21,20 @@ export interface AvailableSlot {
   availableTechnicianCount: number;
 }
 
+export interface RecommendTechniciansOptions {
+  /** Exclude technicians with an overlapping active job in the target window (default: true). */
+  onlyFreeInSlot?: boolean;
+  /** Include non-technician backup staff like owner/dispatcher (default: false). */
+  includeNonTechBackup?: boolean;
+  /** Technician IDs to exclude (e.g. a technician who just declined). */
+  excludeTechnicianIds?: string[];
+  /** Optional explicit window override when job timestamps aren't saved yet. */
+  windowStart?: Date;
+  windowEnd?: Date;
+  /** Transit/cleanup buffer in minutes required before and after existing jobs (default: 30). */
+  bufferMinutes?: number;
+}
+
 export function autoDetectJobSkills(
   title: string = '',
   reportedIssue: string = '',
@@ -152,11 +166,12 @@ export class InternalService {
       },
     });
 
-    // 2. Fallback to default active tenant (Vanguard Electric & Power / Desert Air)
+    // 2. Fallback to primary active tenant
     if (!tenant) {
-      tenant =
-        (await prisma.tenant.findFirst({ where: { slug: 'vanguard-electric', status: 'ACTIVE' } })) ||
-        (await prisma.tenant.findFirst({ where: { status: 'ACTIVE' } }));
+      tenant = await prisma.tenant.findFirst({
+        where: { status: 'ACTIVE' },
+        orderBy: { createdAt: 'asc' },
+      });
     }
 
     if (!tenant) return null;
@@ -630,11 +645,19 @@ export class InternalService {
 
   /**
    * Recommends candidate technicians for an open job based on dynamic appliance mastery,
-   * certifications, proximity, and real-time workload.
+   * certifications, proximity, real-time workload, and time-window availability.
    */
-  static async recommendTechnicians(tenantId: string, jobId: string) {
+  static async recommendTechnicians(
+    tenantId: string,
+    jobId: string,
+    options: RecommendTechniciansOptions = {}
+  ) {
     const cleanTenantId = fromUuid(tenantId) || tenantId;
     const cleanJobId = fromUuid(jobId) || jobId;
+    const onlyFreeInSlot = options.onlyFreeInSlot !== false;
+    const includeNonTechBackup = options.includeNonTechBackup === true;
+    const excludedIds = new Set(options.excludeTechnicianIds || []);
+    const bufferMs = Math.max(0, options.bufferMinutes ?? 30) * 60 * 1000;
 
     // 1. Fetch targeted job with equipment details
     const job = await prisma.job.findFirst({
@@ -662,37 +685,101 @@ export class InternalService {
     }
 
     const isEmergency = job?.priority === 'EMERGENCY';
+    const now = new Date();
+    const targetStart = options.windowStart
+      ? new Date(options.windowStart)
+      : job?.scheduledStart
+      ? new Date(job.scheduledStart)
+      : now;
+    const targetEnd = options.windowEnd
+      ? new Date(options.windowEnd)
+      : job?.scheduledEnd
+      ? new Date(job.scheduledEnd)
+      : new Date(targetStart.getTime() + 2 * 60 * 60 * 1000);
 
     // 3. Load active staff for this tenant
+    const allowedRoleSlugs = includeNonTechBackup
+      ? ['technician', 'owner', 'dispatcher', 'sales_estimator']
+      : ['technician'];
+
     const users = await prisma.user.findMany({
       where: {
         tenantId: cleanTenantId,
         isActive: true,
-        role: { slug: { in: ['technician', 'owner', 'dispatcher', 'sales_estimator'] } },
+        role: { slug: { in: allowedRoleSlugs } },
       },
       include: { role: true },
     });
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // 4. Load active jobs once to evaluate day load and exact slot conflicts
+    const activeJobs = await prisma.job.findMany({
+      where: {
+        tenantId: cleanTenantId,
+        technicianId: { not: null },
+        status: { in: ['DISPATCHED', 'EN_ROUTE', 'ON_SITE', 'SCHEDULED'] },
+        ...(job ? { id: { not: job.id } } : {}),
+      },
+      select: {
+        id: true,
+        technicianId: true,
+        status: true,
+        scheduledDate: true,
+        scheduledStart: true,
+        scheduledEnd: true,
+        createdAt: true,
+      },
+    });
+
+    const targetDayStart = new Date(targetStart);
+    targetDayStart.setHours(0, 0, 0, 0);
+    const targetDayEnd = new Date(targetDayStart);
+    targetDayEnd.setHours(23, 59, 59, 999);
 
     const candidates = [];
     for (let i = 0; i < users.length; i++) {
       const user = users[i];
+
+      // Skip explicitly excluded technicians or those recorded as having already declined this job
+      if (excludedIds.has(user.id)) continue;
+      if (job?.notes && job.notes.includes(`Declined by ${user.name}`)) continue;
+
+      const userJobs = activeJobs.filter((aj) => aj.technicianId === user.id);
+
+      // Check whether this technician has an overlapping active job (including transit buffer) in [targetStart, targetEnd]
+      const hasTimeConflict = userJobs.some((other) => {
+        const otherStart = other.scheduledStart
+          ? new Date(other.scheduledStart)
+          : other.scheduledDate
+          ? new Date(other.scheduledDate)
+          : new Date(other.createdAt);
+        let otherEnd = other.scheduledEnd
+          ? new Date(other.scheduledEnd)
+          : new Date(otherStart.getTime() + 2 * 60 * 60 * 1000);
+
+        // If tech is actively EN_ROUTE or ON_SITE past the scheduled end, treat them as still occupied right now
+        if (['EN_ROUTE', 'ON_SITE'].includes(other.status) && otherEnd < now) {
+          otherEnd = new Date(now.getTime() + 60 * 60 * 1000);
+        }
+
+        const bufferedStart = new Date(otherStart.getTime() - bufferMs);
+        const bufferedEnd = new Date(otherEnd.getTime() + bufferMs);
+        return bufferedStart < targetEnd && bufferedEnd > targetStart;
+      });
+
+      if (onlyFreeInSlot && hasTimeConflict) {
+        continue;
+      }
+
       const isDedicatedTech = user.role?.slug === 'technician';
       const userSkills = user.skills || [];
       const userCerts = user.certifications || [];
       const allUserCapabilities = [...userSkills, ...userCerts].map((s) => s.toLowerCase().trim());
 
-      // Count active assignments today
-      const jobsThatDay = await prisma.job.count({
-        where: {
-          tenantId: cleanTenantId,
-          technicianId: user.id,
-          status: { in: ['DISPATCHED', 'EN_ROUTE', 'ON_SITE', 'SCHEDULED'] },
-          scheduledDate: { gte: today },
-        },
-      });
+      // Count active assignments on target day
+      const jobsThatDay = userJobs.filter((aj) => {
+        const refDate = aj.scheduledStart || aj.scheduledDate || aj.createdAt;
+        return refDate >= targetDayStart && refDate <= targetDayEnd;
+      }).length;
 
       // Match required skills against user capabilities
       const matchedSkills: string[] = [];
@@ -747,7 +834,7 @@ export class InternalService {
       if (!isDedicatedTech) {
         why = `Office staff (${user.role.name}) · Backup only`;
       } else if (isEmergency) {
-        why = `🚨 Emergency Triage: Closest certified tech (${distanceMiles} mi) · ${jobsThatDay} active jobs`;
+        why = `🚨 Emergency Triage: Closest free certified tech (${distanceMiles} mi) · ${jobsThatDay} active jobs`;
       } else if (matchedSkills.length > 0) {
         const masteryTag = user.experienceLevel === 'MASTER_SPECIALIST' ? 'Specialist' : 'Certified';
         why = `🎯 ${masteryTag} in ${matchedSkills.slice(0, 2).join(' & ')} · ${jobsThatDay === 0 ? '0 active load' : `${jobsThatDay} job(s) today`}`;
@@ -772,9 +859,10 @@ export class InternalService {
         },
         distanceMiles,
         jobsThatDay,
+        isAvailableInSlot: !hasTimeConflict,
         isSameZone: true,
-        ratingAverage: 4.9,
-        ratingCount: 22 + i * 6,
+        ratingAverage: null,
+        ratingCount: 0,
         isDedicatedTech,
         matchScore,
         matchedSkills,
@@ -815,16 +903,27 @@ export class InternalService {
    * Assigns a technician to a job, sends email alert, and pushes real-time SSE.
    */
   static async assignTechnician(tenantId: string, jobId: string, technicianId: string) {
+    const cleanTenantId = fromUuid(tenantId) || tenantId;
     const realJobId = fromUuid(jobId);
     const realTechId = fromUuid(technicianId);
 
-    const technician = await prisma.user.findUnique({ where: { id: realTechId } });
+    const existingJob = await prisma.job.findFirst({
+      where: { id: realJobId, tenantId: cleanTenantId },
+      include: { tenant: true },
+    });
+    if (!existingJob) {
+      throw new Error(`Work order ${jobId} not found in tenant`);
+    }
+
+    const technician = await prisma.user.findFirst({
+      where: { id: realTechId, tenantId: cleanTenantId },
+    });
     if (!technician) {
       throw new Error(`Technician ${technicianId} not found`);
     }
 
     const updatedJob = await prisma.job.update({
-      where: { id: realJobId },
+      where: { id: existingJob.id },
       data: {
         technicianId: realTechId,
         status: 'DISPATCHED',
@@ -846,7 +945,7 @@ export class InternalService {
       await MailService.sendJobAssignment({
         to: technician.email,
         technicianName: technician.name,
-        tenantName: 'Vanguard Electric & Power',
+        tenantName: existingJob.tenant?.name || 'Service Operations',
         jobNumber: updatedJob.jobNumber || 'JOB-ACTIVE',
         title: updatedJob.reportedIssue || updatedJob.title || 'Service Visit',
         customerName,
@@ -868,9 +967,18 @@ export class InternalService {
    * Unassigns technician from a job.
    */
   static async unassignTechnician(tenantId: string, jobId: string) {
+    const cleanTenantId = fromUuid(tenantId) || tenantId;
     const realJobId = fromUuid(jobId);
+
+    const existingJob = await prisma.job.findFirst({
+      where: { id: realJobId, tenantId: cleanTenantId },
+    });
+    if (!existingJob) {
+      throw new Error(`Work order ${jobId} not found in tenant`);
+    }
+
     const updatedJob = await prisma.job.update({
-      where: { id: realJobId },
+      where: { id: existingJob.id },
       data: {
         technicianId: null,
         status: 'UNSCHEDULED',
@@ -886,7 +994,15 @@ export class InternalService {
    * Updates job status (COMPLETED, ON_SITE, etc.).
    */
   static async updateJobStatus(tenantId: string, jobId: string, status: string, notes?: string) {
+    const cleanTenantId = fromUuid(tenantId) || tenantId;
     const realJobId = fromUuid(jobId);
+
+    const existingJob = await prisma.job.findFirst({
+      where: { id: realJobId, tenantId: cleanTenantId },
+    });
+    if (!existingJob) {
+      throw new Error(`Work order ${jobId} not found in tenant`);
+    }
 
     let mappedStatus: JobStatus = 'SCHEDULED';
     if (status === 'dispatched' || status === 'DISPATCHED') mappedStatus = 'DISPATCHED';
@@ -896,7 +1012,7 @@ export class InternalService {
     if (status === 'cancelled' || status === 'CANCELLED') mappedStatus = 'CANCELLED';
 
     const updatedJob = await prisma.job.update({
-      where: { id: realJobId },
+      where: { id: existingJob.id },
       data: {
         status: mappedStatus,
         notes: notes ? notes : undefined,
@@ -1068,7 +1184,7 @@ export class InternalService {
           type: 'text',
           label: 'Send text',
           waitDays: 3,
-          content: "Hi {first}, it's Elijah with Desert Air. Any questions about the estimate for {trade}?",
+          content: "Hi {first}, it's Elijah with {company}. Any questions about the estimate for {trade}?",
         },
         {
           id: 'ue-2',
@@ -1082,7 +1198,7 @@ export class InternalService {
           type: 'email',
           label: 'Send email',
           waitDays: 5,
-          content: 'Your Desert Air options and financing, recapped',
+          content: 'Your {company} options and financing, recapped',
         },
         {
           id: 'ue-4',
@@ -1106,7 +1222,7 @@ export class InternalService {
           type: 'text',
           label: 'Send text',
           waitDays: 0,
-          content: 'Hi {first}, a friendly reminder from Desert Air: invoice {ref} is due.',
+          content: 'Hi {first}, a friendly reminder from {company}: invoice {ref} is due.',
         },
         {
           id: 'pdi-2',
@@ -1144,7 +1260,7 @@ export class InternalService {
           type: 'text',
           label: 'Send text',
           waitDays: 0,
-          content: "Sorry we missed your call! This is Elijah, Desert Air's AI receptionist. How can I help you today?",
+          content: "Sorry we missed your call! This is Elijah, {company}'s AI receptionist. How can I help you today?",
         },
       ],
       stopsWhen: ['Customer replies', 'Booked', 'Opt-outs', 'Complaints', 'Disputes', 'Human takeover'],
@@ -1358,11 +1474,11 @@ export class InternalService {
         serviceRequestId: item.serviceRequestId,
         rawServiceRequestId: item.serviceRequestId,
         jobId: matchedJob?.id || item.serviceRequestId,
-        jobNumber: matchedJob?.jobNumber || (item.serviceRequestId.startsWith('JOB-') ? item.serviceRequestId : 'JOB-5001'),
-        jobTitle: matchedJob?.title || 'HVAC Service & Diagnostic',
-        technicianName: matchedJob?.technician?.name || 'Mike Rodriguez',
+        jobNumber: matchedJob?.jobNumber || (item.serviceRequestId.startsWith('JOB-') ? item.serviceRequestId : 'WORK-ORDER'),
+        jobTitle: matchedJob?.title || 'Field Service & Diagnostic',
+        technicianName: matchedJob?.technician?.name || 'Assigned Technician',
         technicianId: matchedJob?.technicianId || null,
-        customerName: matchedJob?.customer?.companyName || matchedJob?.customer?.name || 'Desert Air Customer',
+        customerName: matchedJob?.customer?.companyName || matchedJob?.customer?.name || 'Customer',
         retellCallId: item.retellCallId ?? null,
         progress: item.progress,
         challenges: item.challenges ?? null,

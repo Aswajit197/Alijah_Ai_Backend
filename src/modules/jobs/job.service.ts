@@ -1,10 +1,12 @@
 import { prisma } from '../../config/database.js';
+import { env } from '../../config/env.js';
 import { JobStatus } from '@prisma/client';
 import { broadcastJobUpdate } from '../../utils/jobEvents.js';
 import { MailService } from '../../services/mail.service.js';
 import { TenantSettingsService } from '../../services/tenantSettings.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
-import { autoDetectJobSkills } from '../internal/internal.service.js';
+import { autoDetectJobSkills, InternalService } from '../internal/internal.service.js';
+import { DEFAULT_TENANT_UUID, toUuid } from '../internal/id-mapper.js';
 import jwt from 'jsonwebtoken';
 
 export interface CreateJobInput {
@@ -468,37 +470,16 @@ export class JobService {
     const currentTechName = job.technician?.name || 'Assigned Technician';
     const decliningTechId = technicianUserId || job.technicianId;
 
-    // 1. Search for other active certified technicians in the same company
-    const candidateTechnicians = await prisma.user.findMany({
-      where: {
-        tenantId,
-        isActive: true,
-        id: decliningTechId ? { not: decliningTechId } : undefined,
-        role: {
-          slug: { in: ['technician'] },
-        },
-      },
-      include: {
-        jobsAssigned: {
-          where: {
-            status: { in: ['SCHEDULED', 'DISPATCHED', 'EN_ROUTE', 'ON_SITE'] },
-          },
-        },
-      },
+    // 1. Find next free, skill-ranked certified technician in the same company
+    const candidates = await InternalService.recommendTechnicians(tenantId, jobId, {
+      onlyFreeInSlot: true,
+      includeNonTechBackup: false,
+      excludeTechnicianIds: decliningTechId ? [decliningTechId] : [],
     });
 
-    // Filter out anyone who has already declined this job (recorded in notes)
-    const validCandidates = candidateTechnicians.filter((t) => {
-      if (!job.notes) return true;
-      return !job.notes.includes(`Declined by ${t.name}`);
-    });
-
-    // Sort by active workload ascending (lightest workload gets the job first)
-    validCandidates.sort((a, b) => a.jobsAssigned.length - b.jobsAssigned.length);
-
-    if (validCandidates.length > 0) {
-      // Reassign to next best technician
-      const nextTech = validCandidates[0];
+    if (candidates.length > 0) {
+      // Reassign to next best free technician
+      const nextTech = candidates[0].technician;
       const reassignNote = `[Elijah AI Auto-Dispatch] Declined by ${currentTechName}${
         reason ? ` (Reason: ${reason})` : ''
       }. Automatically re-assigned to ${nextTech.name}.`;
@@ -507,7 +488,7 @@ export class JobService {
         where: { id: jobId },
         data: {
           technicianId: nextTech.id,
-          status: 'SCHEDULED', // Offered to new tech
+          status: 'DISPATCHED',
           notes: job.notes ? `${job.notes}\n${reassignNote}` : reassignNote,
         },
         include: {
@@ -535,7 +516,7 @@ export class JobService {
           gateCode: updated.gateCode,
           scheduledWindow: windowStr,
           priority: updated.priority,
-          portalUrl: `${process.env.COMPANY_FRONTEND_URL || 'http://localhost:3000'}/tech`,
+          portalUrl: `${process.env.COMPANY_FRONTEND_URL || process.env.COMPANY_APP_URL || 'http://localhost:3000'}/tech`,
         });
       } catch (mailErr) {
         console.warn('Mail notification failed:', mailErr);
@@ -577,17 +558,17 @@ export class JobService {
         message: `Work order declined by ${currentTechName}. Elijah AI autonomous dispatch automatically re-assigned it to ${nextTech.name}.`,
       };
     } else {
-      // No available technician - Escalate to Dispatcher Queue
+      // No free technician available in this slot - Escalate to Needs Attention / Dispatcher Queue
       const escalationNote = `[ESCALATION] Declined by ${currentTechName}${
         reason ? ` (Reason: ${reason})` : ''
-      }. No other available technicians in route. Escalated to Dispatcher Triage Queue.`;
+      }. No other free technicians available in this window. Escalated to Needs Attention queue.`;
 
       const updated = await prisma.job.update({
         where: { id: jobId },
         data: {
           technicianId: null,
           status: 'UNSCHEDULED',
-          priority: 'HIGH', // Escalate priority
+          priority: job.priority === 'EMERGENCY' ? 'EMERGENCY' : 'HIGH',
           notes: job.notes ? `${job.notes}\n${escalationNote}` : escalationNote,
         },
         include: {
@@ -603,8 +584,8 @@ export class JobService {
         tenantId,
         userId: null,
         type: 'ESCALATION_REQUIRED',
-        title: `⚠️ Dispatch Escalation: ${updated.jobNumber || 'Work Order'} Unassigned`,
-        message: `Declined by ${currentTechName}. No other active technicians available — escalated to Dispatcher Triage Queue.`,
+        title: `⚠️ Dispatch Escalation: ${updated.jobNumber || 'Work Order'} Needs Attention`,
+        message: `Declined by ${currentTechName}. No other free technicians available in this window — moved to Needs Attention.`,
         priority: 'URGENT',
         link: `/schedule?jobId=${updated.id}`,
         entityType: 'JOB',
@@ -617,7 +598,7 @@ export class JobService {
         previousTechnician: currentTechName,
         newTechnician: null,
         job: updated,
-        message: `Work order declined. No other available technicians found — escalated to Dispatcher Triage Queue.`,
+        message: `Work order declined. No other free technicians available — moved to Needs Attention for manual dispatch.`,
       };
     }
   }
@@ -906,6 +887,7 @@ export class JobService {
     // Retrieve exact dispatch and status transition notifications for the timeline
     const timelineEvents = await prisma.notification.findMany({
       where: {
+        tenantId: job.tenantId,
         OR: [
           { entityId: job.id },
           ...(job.jobNumber ? [{ message: { contains: job.jobNumber } }] : []),
@@ -1091,6 +1073,42 @@ export class JobService {
     const randomSuffix = Math.floor(1000 + Math.random() * 9000);
     const jobNumber = `JOB-${randomSuffix}`;
 
+    // Resolve requested arrival window into concrete scheduledStart / scheduledEnd timestamps
+    const resolveWindow = (pref?: string): { start: Date; end: Date } => {
+      const now = new Date();
+      const lower = (pref || '').toLowerCase();
+
+      const buildWindow = (startHour: number, endHour: number) => {
+        const start = new Date(now);
+        start.setHours(startHour, 0, 0, 0);
+        const end = new Date(now);
+        end.setHours(endHour, 0, 0, 0);
+        // If less than 30 min remains in today's window, roll forward to tomorrow
+        if (now.getTime() >= end.getTime() - 30 * 60 * 1000) {
+          start.setDate(start.getDate() + 1);
+          end.setDate(end.getDate() + 1);
+        }
+        return { start: start < now ? now : start, end };
+      };
+
+      if (lower.includes('morning') || lower.includes('8:00')) {
+        return buildWindow(8, 12);
+      }
+      if (lower.includes('afternoon') || lower.includes('12:00')) {
+        return buildWindow(12, 16);
+      }
+      if (lower.includes('evening') || lower.includes('4:00') || lower.includes('16:00')) {
+        return buildWindow(16, 20);
+      }
+
+      return {
+        start: now,
+        end: new Date(now.getTime() + 2 * 60 * 60 * 1000),
+      };
+    };
+
+    const { start: scheduledStart, end: scheduledEnd } = resolveWindow(input.preferredWindow);
+
     // 5. Create Work Order
     const job = await prisma.job.create({
       data: {
@@ -1104,6 +1122,9 @@ export class JobService {
         gateCode: input.gateCode || customer.gateCode || undefined,
         priority: input.priority || 'NORMAL',
         status: 'UNSCHEDULED',
+        scheduledDate: scheduledStart,
+        scheduledStart,
+        scheduledEnd,
         notes: input.preferredWindow ? `Preferred Window: ${input.preferredWindow}` : undefined,
       },
     });
@@ -1114,46 +1135,23 @@ export class JobService {
     let assignedTechName: string | null = null;
 
     if (settings.dispatchPolicy === 'ALLOW') {
-      // Mode A: Autonomous AI Dispatch (ALLOW) -> Immediate auto-dispatch
-      const availableTechs = await prisma.user.findMany({
-        where: {
-          tenantId,
-          isActive: true,
-          role: { slug: { in: ['technician'] } },
-        },
-        include: { role: true },
-        orderBy: { createdAt: 'asc' },
+      // Mode A: Autonomous AI Dispatch (ALLOW) -> Match free certified technicians by skills & slot availability
+      const candidates = await InternalService.recommendTechnicians(tenantId, job.id, {
+        onlyFreeInSlot: true,
+        includeNonTechBackup: false,
+        windowStart: scheduledStart,
+        windowEnd: scheduledEnd,
       });
 
-      if (availableTechs.length > 0) {
-        // Evaluate candidate workload and distance
-        const scoredTechs = await Promise.all(
-          availableTechs.map(async (tech) => {
-            const activeCount = await prisma.job.count({
-              where: {
-                tenantId,
-                technicianId: tech.id,
-                status: { in: ['DISPATCHED', 'EN_ROUTE', 'ON_SITE'] },
-              },
-            });
-            return { tech, activeCount };
-          })
-        );
-        scoredTechs.sort((a, b) => a.activeCount - b.activeCount);
-        const bestTech = scoredTechs[0].tech;
-
-        const scheduledStart = new Date();
-        const scheduledEnd = new Date(Date.now() + 2 * 60 * 60 * 1000);
+      if (candidates.length > 0) {
+        const bestTech = candidates[0].technician;
 
         const updatedJob = await prisma.job.update({
           where: { id: job.id },
           data: {
             technicianId: bestTech.id,
             status: 'DISPATCHED',
-            scheduledDate: scheduledStart,
-            scheduledStart,
-            scheduledEnd,
-            notes: `${job.notes || ''} [Autonomous AI Dispatch] Assigned to ${bestTech.name} based on 0 active load and zone availability.`.trim(),
+            notes: `${job.notes || ''} [Autonomous AI Dispatch] Assigned to ${bestTech.name} (${candidates[0].why}).`.trim(),
           },
           include: { customer: true, technician: true },
         });
@@ -1204,6 +1202,27 @@ export class JobService {
             priority: input.priority || 'NORMAL',
           }).catch((e: any) => console.error('Failed to notify tech via email:', e));
         }
+      } else {
+        // No free certified technician in this window -> escalate to Needs Attention
+        const updatedEscalated = await prisma.job.update({
+          where: { id: job.id },
+          data: {
+            notes: `${job.notes || ''} [ESCALATION] No free technicians available for this window. Escalated to Needs Attention queue.`.trim(),
+          },
+        });
+        broadcastJobUpdate(updatedEscalated.id, updatedEscalated);
+
+        NotificationService.create({
+          tenantId,
+          userId: null,
+          type: 'ESCALATION_REQUIRED',
+          title: `⚠️ Unassigned Booking: ${job.jobNumber} Needs Attention`,
+          message: `${customer.name}: ${input.reportedIssue || job.title} — All technicians busy in this window.`,
+          priority: 'URGENT',
+          link: `/schedule?jobId=${job.id}`,
+          entityType: 'JOB',
+          entityId: job.id,
+        }).catch(() => {});
       }
     } else {
       // Mode B: Human Dispatcher Triage (RECOMMEND) -> Push to /schedule triage queue
@@ -1241,17 +1260,18 @@ export class JobService {
       ? await prisma.tenant.findFirst({ where: { slug: tenantSlug } })
       : await prisma.tenant.findFirst();
 
-    const companyName = tenant?.name || 'Vanguard Electric & Power';
+    const companyName = tenant?.name || 'Service Company';
+    const serviceTenantId = tenant ? toUuid(tenant.id) : DEFAULT_TENANT_UUID;
 
-    // 1. Generate dev JWT token for voice-service auth
+    // 1. Generate internal service JWT for voice-service auth
     const token = jwt.sign(
       {
         sub: 'public-caller',
-        tenantId: '11111111-1111-4111-8111-111111111111',
+        tenantId: serviceTenantId,
         roles: ['owner'],
         name: companyName,
       },
-      process.env.JWT_SECRET || 'super-secret-jwt-key-elijah-ai-2026-very-secure',
+      env.JWT_SECRET,
       {
         issuer: 'elijah-auth-dev',
         audience: 'elijah-services',
@@ -1297,8 +1317,11 @@ export class JobService {
     }
 
     // 4. Resilient Fallback: Direct Retell AI Web Call creation
-    const retellApiKey = process.env.RETELL_API_KEY || 'key_829d9744ce4e92946621ef640494';
-    const retellAgentId = process.env.RETELL_AGENT_ID || 'agent_1477c743cde2e09689626836cd';
+    const retellApiKey = process.env.RETELL_API_KEY;
+    const retellAgentId = process.env.RETELL_AGENT_ID;
+    if (!retellApiKey || !retellAgentId) {
+      throw new Error('Voice call engine is not configured (RETELL_API_KEY / RETELL_AGENT_ID missing)');
+    }
 
     const directRes = await fetch('https://api.retellai.com/v3/create-web-call', {
       method: 'POST',
@@ -1309,7 +1332,7 @@ export class JobService {
       body: JSON.stringify({
         agent_id: retellAgentId,
         metadata: {
-          tenantId: tenant?.id || '11111111-1111-4111-8111-111111111111',
+          tenantId: tenant?.id || serviceTenantId,
           company_name: companyName,
         },
         retell_llm_dynamic_variables: {
@@ -1341,10 +1364,10 @@ export class JobService {
       const token = jwt.sign(
         {
           sub: 'backend-sync',
-          tenantId: '11111111-1111-4111-8111-111111111111',
+          tenantId: toUuid(tenantId),
           roles: ['owner'],
         },
-        process.env.JWT_SECRET || 'super-secret-jwt-key-elijah-ai-2026-very-secure',
+        env.JWT_SECRET,
         {
           issuer: 'elijah-auth-dev',
           audience: 'elijah-services',
@@ -1398,8 +1421,8 @@ export class JobService {
 
         if (req.customerId) {
           try {
-            const coreUrl = process.env.CORE_SERVICE_URL || `http://localhost:${process.env.PORT || 5000}`;
-            const coreToken = process.env.CORE_SERVICE_TOKEN || 'replace-with-a-long-random-string';
+            const coreUrl = process.env.CORE_SERVICE_URL || `http://localhost:${env.PORT}`;
+            const coreToken = env.CORE_SERVICE_TOKEN;
             const custRes = await fetch(`${coreUrl}/internal/v1/customers/${req.customerId}`, {
               headers: {
                 'x-service-token': coreToken,
@@ -1519,15 +1542,18 @@ export class JobService {
   /**
    * Lists live AI voice calls from voice-service and auto-syncs with Retell.
    */
-  static async listCalls() {
+  static async listCalls(tenantId?: string) {
+    const tenant = tenantId
+      ? await prisma.tenant.findUnique({ where: { id: tenantId }, select: { id: true, name: true } })
+      : null;
     const token = jwt.sign(
       {
         sub: 'staff-user',
-        tenantId: '11111111-1111-4111-8111-111111111111',
+        tenantId: tenant ? toUuid(tenant.id) : DEFAULT_TENANT_UUID,
         roles: ['owner'],
-        name: 'Vanguard Electric & Power',
+        name: tenant?.name || 'Service Company',
       },
-      process.env.JWT_SECRET || 'super-secret-jwt-key-elijah-ai-2026-very-secure',
+      env.JWT_SECRET,
       {
         issuer: 'elijah-auth-dev',
         audience: 'elijah-services',
@@ -1585,15 +1611,18 @@ export class JobService {
   /**
    * Retrieves single live AI voice call details with transcript, auto-syncing from Retell if needed.
    */
-  static async getCallDetail(callId: string) {
+  static async getCallDetail(callId: string, tenantId?: string) {
+    const tenant = tenantId
+      ? await prisma.tenant.findUnique({ where: { id: tenantId }, select: { id: true, name: true } })
+      : null;
     const token = jwt.sign(
       {
         sub: 'staff-user',
-        tenantId: '11111111-1111-4111-8111-111111111111',
+        tenantId: tenant ? toUuid(tenant.id) : DEFAULT_TENANT_UUID,
         roles: ['owner'],
-        name: 'Vanguard Electric & Power',
+        name: tenant?.name || 'Service Company',
       },
-      process.env.JWT_SECRET || 'super-secret-jwt-key-elijah-ai-2026-very-secure',
+      env.JWT_SECRET,
       {
         issuer: 'elijah-auth-dev',
         audience: 'elijah-services',
